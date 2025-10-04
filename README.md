@@ -1,6 +1,6 @@
 # DICOM-RT Storage Receiver Service
 
-A lightweight Storage SCP that receives DICOM-RT objects (RTPLAN, RTSTRUCT, RTDOSE, etc.) over the standard DICOM networking protocol and stores them to disk with timestamped filenames. It interoperates with common DICOM clients.
+A lightweight Storage SCP that receives DICOM-RT objects (RTPLAN, RTSTRUCT, RTDOSE, etc.) over the standard DICOM networking protocol and stores them to disk. It interoperates with common DICOM clients.
 
 ## Features
 - Storage SCP for DICOM-RT SOP Classes
@@ -8,6 +8,7 @@ A lightweight Storage SCP that receives DICOM-RT objects (RTPLAN, RTSTRUCT, RTDO
 - Accepts all transfer syntaxes, including compressed
 - Concurrent connections supported (pynetdicom’s threaded server)
 - Logging to file and console with timestamps
+- Per-patient storage (one subfolder per patient using PESEL when available), short filenames with modality prefix
 - Optional Verification (C-ECHO) support
 
 ## Quick start
@@ -33,8 +34,10 @@ python app.py --port 11112 --storage-dir ./storage --ae-title RTSTORE --bind 0.0
 storescu -aec RTSTORE 127.0.0.1 11112 /path/to/rtobject.dcm
 ```
 
-4) Files will be saved under `./storage/<PESEL_or_PatientID>/<MODALITY>_<yyyymmdd>/` with names like:
-`2025-10-04T12-34-56.789_RTSTRUCT_1.2.840....dcm`
+4) Files will be saved under `./storage/<PATIENT_KEY>/` where PATIENT_KEY prefers the Polish PESEL if available, otherwise PatientID, otherwise `UNKNOWN`.
+Filenames: `CT1.2.840....dcm`, `RS1.2.840....dcm`, `RP1.2.840....dcm`, `RD1.2.840....dcm` (no dates).
+If a file with the same SOPInstanceUID already exists anywhere under `storage/`, it will be skipped (not overwritten) and logged as "Skipped existing".
+On startup, the server logs a list of local IPs, e.g.: `Connect using any of: 10.0.0.98, 127.0.0.1:11112`.
 
 ## Configuration
 You can pass options on the CLI or use a YAML file:
@@ -60,11 +63,12 @@ Key options:
 - Accepts all common transfer syntaxes
 - Works with DCMTK, Orthanc, ARIA, and other SCUs that support DICOM Storage
 
-If your client uses vendor/private SOP Class UIDs (e.g., “RT Plan Varian 1”), add those UIDs under `extra_sop_class_uids` in `config.yaml`. The server will advertise them and accept objects for those classes.
+- Private/vendor SOP Classes: The server dynamically accepts any SOP Class UID requested by the peer during association (including vendor/private UIDs like “RT Plan Varian 1”), so you don’t need to configure them explicitly. The `extra_sop_class_uids` option remains available if you prefer to pre-advertise specific UIDs.
 
 ## Notes
 - This service does NOT provide Query/Retrieve (Q/R); it’s a pure Storage SCP. See `Setup.md` for client settings.
 - Ensure firewall allows inbound TCP to the chosen port.
+- Filenames are `<PREFIX><SOPInstanceUID>.dcm` for deduplication. If an incoming object lacks SOPInstanceUID, a UUID-based fallback filename is used and deduplication may not apply.
 
 ## License
 MIT

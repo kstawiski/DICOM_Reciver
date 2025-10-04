@@ -38,7 +38,12 @@ If `enable_echo` is true in `config.yaml` (default), clients may test connectivi
 - Port: same as server
 
 ## Where files go
-Files are saved under `storage/<PESEL_or_PatientID>/<MODALITY>_<yyyymmdd>/` with timestamped filenames. If PatientID is missing, `UNKNOWN` is used.
+Files are saved under `storage/<PATIENT_KEY>/` where `<PATIENT_KEY>` prefers the Polish PESEL when available (validated for checksum), otherwise uses `PatientID`, otherwise `UNKNOWN`.
+Filenames are short and modality-prefixed, e.g., `CT1.2.840....dcm`, `RS1.2.840....dcm`, `RP1.2.840....dcm`, `RD1.2.840....dcm`.
+If an identical SOPInstanceUID already exists anywhere under `storage/` (any patient folder), the server skips storing the duplicate and logs the event.
+
+## Startup IPs
+When the service starts, it logs the list of local IPv4 addresses you can use to connect (plus `127.0.0.1`).
 
 ## Changing server settings
 Edit `config.yaml` or use CLI flags when starting the server:

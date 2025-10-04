@@ -9,7 +9,7 @@ Features:
 - Configurable AE Title, bind address, port, storage directory
 - Accepts all transfer syntaxes
 - Concurrent connections (threaded server)
-- Timestamped logging and file naming; per-patient directory using PESEL if available
+- Timestamped logging; flat storage with short filenames
 - Optional Verification (C-ECHO)
 
 Usage: python app.py --help
@@ -24,6 +24,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
+import socket
+import uuid
 
 import yaml
 from pydicom.dataset import Dataset
@@ -51,41 +53,129 @@ def ensure_dir(p: Path) -> None:
     p.mkdir(parents=True, exist_ok=True)
 
 
-def build_storage_path(base: Path, ds) -> Path:
-    """Build target path based on date and patient identifier.
+def _modality_prefix(ds) -> str:
+    """Map modality/SOP class into a short file prefix.
 
-    If available, use ds.PatientID as PESEL to organize per patient.
-    Fallback to "UNKNOWN" when missing.
+    Examples:
+    - CT -> CT
+    - RTPLAN -> RP
+    - RTSTRUCT -> RS
+    - RTDOSE -> RD
+    - RTIMAGE -> RI
+    Fallback: first two letters of modality or 'DC'.
     """
-    date = datetime.now()
-    patient_id = getattr(ds, "PatientID", None) or "UNKNOWN"
-    # Normalize to safe folder name
-    patient_id = str(patient_id).strip().replace(os.sep, "_")
-
-    # SOP Class type hint in filename if possible
-    sop_class = getattr(ds, "SOPClassUID", "")
-    mod = getattr(ds, "Modality", "").upper() if getattr(ds, "Modality", None) else ""
-    # Prefer Modality if provided, else RT type derived from SOP Class if known
-    if not mod and sop_class:
-        # Rough mapping for readability only
-        if "RTSTRUCT" in sop_class or sop_class.endswith(".66.1"):
+    mod = str(getattr(ds, "Modality", "")).upper()
+    if not mod:
+        sop_class = str(getattr(ds, "SOPClassUID", ""))
+        if sop_class.endswith(".66.1"):
             mod = "RTSTRUCT"
         elif sop_class.endswith(".66.2"):
             mod = "RTPLAN"
         elif sop_class.endswith(".66.3"):
             mod = "RTDOSE"
-        else:
-            mod = "DICOM"
+        elif sop_class.endswith(".66.4"):
+            mod = "RTIMAGE"
 
-    # Build directory: <PESEL>/<MODALITY>_<yyyymmdd>
-    date_key = date.strftime("%Y%m%d")
-    target_dir = base / patient_id / f"{mod}_{date_key}"
-    ensure_dir(target_dir)
+    mapping = {
+        "RTPLAN": "RP",
+        "RTSTRUCT": "RS",
+        "RTDOSE": "RD",
+        "RTIMAGE": "RI",
+    }
+    if mod in mapping:
+        return mapping[mod]
+    if mod:
+        return mod[:2]
+    return "DC"
 
-    ts = date.strftime("%Y-%m-%dT%H-%M-%S.%f")[:-3]
-    sopuid = getattr(ds, "SOPInstanceUID", "no_uid")
-    fname = f"{ts}_{mod}_{sopuid}.dcm"
-    return target_dir / fname
+
+def _is_pesel(value: str) -> bool:
+    s = ''.join(ch for ch in str(value) if ch.isdigit())
+    if len(s) != 11:
+        return False
+    try:
+        digits = [int(c) for c in s]
+    except ValueError:
+        return False
+    weights = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3]
+    total = sum(digits[i] * weights[i] for i in range(10))
+    check = (10 - (total % 10)) % 10
+    return digits[10] == check
+
+
+def _patient_key(ds) -> str:
+    """Return preferred patient folder name: PESEL if available, else PatientID, else UNKNOWN.
+
+    Heuristics:
+    - If PatientID is an 11-digit PESEL and passes checksum, use it.
+    - Else, if OtherPatientIDs contains an 11-digit PESEL, use that.
+    - Else, if OtherPatientIDsSequence items contain PatientID that is valid PESEL, use that.
+    - Else, use PatientID (sanitized) if present.
+    - Else, "UNKNOWN".
+    """
+    # 1) PatientID direct
+    pid = getattr(ds, 'PatientID', None)
+    if pid and _is_pesel(str(pid)):
+        key = str(pid)
+    else:
+        key = None
+
+    # 2) OtherPatientIDs (0010,1000) as string with possible tokens
+    if not key:
+        opids = getattr(ds, 'OtherPatientIDs', None)
+        if opids:
+            # Look for 11-digit sequences
+            tokens = [tok for tok in str(opids).replace('\\', ' ').replace('/', ' ').split()]
+            for tok in tokens:
+                if _is_pesel(tok):
+                    key = tok
+                    break
+
+    # 3) OtherPatientIDsSequence (0010,1002)
+    if not key:
+        seq = getattr(ds, 'OtherPatientIDsSequence', None)
+        try:
+            for item in (seq or []):
+                cand = getattr(item, 'PatientID', None)
+                if cand and _is_pesel(str(cand)):
+                    key = str(cand)
+                    break
+        except Exception:
+            pass
+
+    # 4) Fallback to PatientID (non-PESEL)
+    if not key and pid:
+        key = str(pid)
+
+    # 5) Final fallback
+    if not key:
+        key = 'UNKNOWN'
+
+    # Sanitize folder name
+    safe = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '_' for ch in key).strip('_')
+    if not safe:
+        safe = 'UNKNOWN'
+    return safe[:64]
+
+
+def build_storage_path(base: Path, ds) -> Path:
+    """Build per-patient storage path using <PATIENT_KEY>/<PREFIX><SOPInstanceUID>.dcm.
+
+    - One subdirectory per patient. Patient key prefers PESEL over PatientID.
+    - Filenames are short: <PREFIX><SOPInstanceUID>.dcm
+    - If SOPInstanceUID is missing, a random UUID fallback is used (NOUID_<uuid>.dcm)
+      and deduplication cannot be guaranteed for such objects.
+    """
+    sopuid = getattr(ds, "SOPInstanceUID", None)
+    if sopuid:
+        prefix = _modality_prefix(ds)
+        fname = f"{prefix}{sopuid}.dcm"
+    else:
+        # Fallback name when SOPInstanceUID is missing; avoid date in filename
+        fname = f"NOUID_{uuid.uuid4().hex}.dcm"
+    patient_dir = base / _patient_key(ds)
+    ensure_dir(patient_dir)
+    return patient_dir / fname
 
 
 class RTStorageSCP:
@@ -117,7 +207,7 @@ class RTStorageSCP:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
         # File handler
-        fh = RotatingFileHandler(self.log_file, maxBytes=5 * 1024 * 1024, backupCount=3)
+        fh = RotatingFileHandler(self.log_file, maxBytes=2 * 1024 * 1024, backupCount=3)
         fh.setFormatter(fmt)
         fh.setLevel(level)
         self.logger.addHandler(fh)
@@ -150,6 +240,7 @@ class RTStorageSCP:
 
         # Register event handlers
         handlers = [
+            (evt.EVT_REQUESTED, self.handle_assoc_requested),
             (evt.EVT_C_STORE, self.handle_store),
             (evt.EVT_ACCEPTED, self.handle_assoc_accepted),
             (evt.EVT_ABORTED, self.handle_assoc_aborted),
@@ -172,8 +263,17 @@ class RTStorageSCP:
         ds.file_meta = event.file_meta
         try:
             target = build_storage_path(self.storage_dir, ds)
-            # Ensure parent dir exists (should already exist)
-            ensure_dir(target.parent)
+            # Skip if already present (dedup by SOPInstanceUID across all patient dirs)
+            sopuid = getattr(ds, "SOPInstanceUID", None)
+            if sopuid:
+                # Recursive match: any file ending with SOPInstanceUID.dcm (any patient folder, any prefix)
+                existing = list(self.storage_dir.glob(f"**/*{sopuid}.dcm"))
+                if existing:
+                    from_aet = self._safe_aet(event.assoc.requestor.ae_title)
+                    called_aet = self._safe_aet(event.assoc.acceptor.ae_title)
+                    self.logger.info(f"Skipped existing: {existing[0]} | From AET={from_aet} | Called AET={called_aet}")
+                    return 0x0000
+
             ds.save_as(str(target), write_like_original=False)
             # Be robust to str/bytes across pynetdicom versions
             from_aet = self._safe_aet(event.assoc.requestor.ae_title)
@@ -183,6 +283,31 @@ class RTStorageSCP:
         except Exception as e:
             self.logger.exception(f"Failed to store incoming object: {e}")
             return 0xA700  # Out of resources / Unable to store
+
+    def handle_assoc_requested(self, event):
+        """Dynamically add any requested abstract syntaxes to supported contexts.
+
+        This allows accepting private/vendor SOP Class UIDs without pre-config.
+        """
+        try:
+            # Build a set of currently supported abstract syntaxes
+            current = {str(cx.abstract_syntax) for cx in getattr(self.ae, 'supported_contexts', [])}
+            added = []
+            for cx in getattr(event.requestor, 'requested_contexts', []) or []:
+                as_uid = str(getattr(cx, 'abstract_syntax', ''))
+                if as_uid and as_uid not in current:
+                    try:
+                        self.ae.add_supported_context(as_uid, ALL_TRANSFER_SYNTAXES)
+                        added.append(as_uid)
+                        current.add(as_uid)
+                    except Exception:
+                        # Continue trying others
+                        pass
+            if added:
+                self.logger.debug(f"Dynamically added supported SOP Classes: {added}")
+        except Exception:
+            # Don't fail the association just because dynamic add failed
+            pass
 
     def handle_assoc_accepted(self, event):
         assoc = event.assoc
@@ -217,6 +342,13 @@ class RTStorageSCP:
 
     def start(self, block: bool = True):
         self.logger.info(f"Starting Storage SCP on {self.bind}:{self.port} AE='{self.ae_title}' storage_dir='{self.storage_dir}'")
+        # Discover and print local IPv4 addresses for convenience
+        try:
+            ips = self._list_local_ipv4()
+            if ips:
+                self.logger.info(f"Connect using any of: {', '.join(sorted(ips))}:{self.port}")
+        except Exception:
+            pass
         self._server = self.ae.start_server((self.bind, self.port), block=block, evt_handlers=self.handlers)
         return self._server
 
@@ -224,6 +356,46 @@ class RTStorageSCP:
         if self._server is not None:
             self.logger.info("Shutting down Storage SCP...")
             self._server.shutdown()
+
+    @staticmethod
+    def _list_local_ipv4() -> list[str]:
+        ips = set()
+        # Primary outbound IP via UDP trick
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ips.add(s.getsockname()[0])
+        except Exception:
+            pass
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+        # Hostname resolution
+        try:
+            host = socket.gethostname()
+            for addr in socket.getaddrinfo(host, None):
+                if addr[0] == socket.AF_INET:
+                    ips.add(addr[4][0])
+        except Exception:
+            pass
+
+        # gethostbyname_ex
+        try:
+            host = socket.gethostname()
+            _, _, addrs = socket.gethostbyname_ex(host)
+            for a in addrs:
+                ips.add(a)
+        except Exception:
+            pass
+
+        # Always include localhost
+        ips.add("127.0.0.1")
+        # Remove 0.0.0.0 if present
+        ips.discard("0.0.0.0")
+        return list(ips)
 
 
 def parse_args(argv=None) -> argparse.Namespace:
