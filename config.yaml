@@ -1,0 +1,12 @@
+ae_title: RTSTORE
+bind: 0.0.0.0
+port: 11112
+storage_dir: ./storage
+log_file: ./logs/rt_store.log
+log_level: INFO
+enable_echo: true
+# Optional: add private/vendor SOP Class UIDs here if your client uses them.
+# Example Varian RT Plan private UID (placeholder):
+# extra_sop_class_uids:
+#   - "1.2.840.113704.1.111.101"  # replace with actual UID from your client
+extra_sop_class_uids: []
